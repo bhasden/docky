@@ -403,69 +403,32 @@ final class DockEditorOverlayWindowController: NSWindowController {
     }
 
     private func updateFrame() {
-        guard let window else {
-            return
-        }
-
-        let screenFrame = mainWindow?.screen?.frame ?? NSScreen.main?.frame ?? .zero
+        guard let window, let mainWindow, let screen = mainWindow.screen ?? NSScreen.main else { return }
         let position = preferences.windowPosition.resolved(systemOrientation: DockSettingsService.shared.orientation)
-        let overlayFrame = insetOverlayFrame(screenFrame: screenFrame, position: position)
-
-        if let mainWindow {
-            let visibleDockFrame = mainWindow.frame.intersection(overlayFrame)
-            if visibleDockFrame.isNull || visibleDockFrame.isEmpty {
-                overlayState.dockFrame = .zero
-            } else {
-                overlayState.dockFrame = CGRect(
-                    x: visibleDockFrame.minX - overlayFrame.minX,
-                    y: overlayFrame.maxY - visibleDockFrame.maxY,
-                    width: visibleDockFrame.width,
-                    height: visibleDockFrame.height
-                ).integral
-            }
-        } else {
-            overlayState.dockFrame = .zero
-        }
-
-        window.setFrame(overlayFrame.integral, display: true)
-    }
-
-    private func insetOverlayFrame(screenFrame: CGRect, position: ResolvedDockWindowPosition) -> CGRect {
-        guard let mainWindow else {
-            return screenFrame
-        }
-
-        var frame = screenFrame
-        let insetAmount = max(0, dockExtent(for: mainWindow.frame, position: position))
-
+        let bounds = screen.visibleFrame
+        // Use the dock's absolute inner edge. A panel sized from screen.frame
+        // can be pushed down by AppKit to clear the menu bar on presentation.
+        let dock = mainWindow.frame
+        let gap: CGFloat = 12
+        var frame = bounds
         switch position {
         case .bottom:
-            frame.origin.y += insetAmount
-            frame.size.height -= insetAmount
+            frame.origin.y = max(bounds.minY, ceil(dock.maxY + gap))
+            frame.size.height = bounds.maxY - frame.minY
         case .top:
-            frame.size.height -= insetAmount
+            frame.size.height = min(bounds.maxY, floor(dock.minY - gap)) - bounds.minY
         case .left:
-            frame.origin.x += insetAmount
-            frame.size.width -= insetAmount
+            frame.origin.x = max(bounds.minX, ceil(dock.maxX + gap))
+            frame.size.width = bounds.maxX - frame.minX
         case .right:
-            frame.size.width -= insetAmount
+            frame.size.width = min(bounds.maxX, floor(dock.minX - gap)) - bounds.minX
         }
-
-        return frame
-    }
-
-    private func dockExtent(for frame: CGRect, position: ResolvedDockWindowPosition) -> CGFloat {
-        switch position {
-        case .bottom, .top:
-            frame.height
-        case .left, .right:
-            frame.width
-        }
+        guard frame.size.width > 0, frame.size.height > 0 else { return }
+        window.setFrame(frame, display: true)
     }
 }
 
 private final class DockEditorOverlayState: ObservableObject {
-    @Published var dockFrame: CGRect = .zero
     @Published var searchText = ""
     @Published var selectedCategory: DockEditorGalleryCategory = .all
     @Published var selectedItemID: String?
@@ -533,7 +496,6 @@ private struct DockEditorOverlayView: View {
                     }
 
                 layout(in: proxy.size)
-                    .offset(y: position == .bottom ? -28 : 0)
             }
             .ignoresSafeArea()
         }
@@ -546,25 +508,21 @@ private struct DockEditorOverlayView: View {
             VStack {
                 Spacer()
                 editorBrowser(in: availableSize)
-                    .padding(.bottom, paletteInset)
             }
         case .top:
             VStack {
                 editorBrowser(in: availableSize)
-                    .padding(.top, paletteInset)
                 Spacer()
             }
         case .left:
             HStack {
                 editorBrowser(in: availableSize)
-                    .padding(.leading, paletteInset)
                 Spacer()
             }
         case .right:
             HStack {
                 Spacer()
                 editorBrowser(in: availableSize)
-                    .padding(.trailing, paletteInset)
             }
         }
     }
@@ -581,31 +539,22 @@ private struct DockEditorOverlayView: View {
         preferences.windowPosition.resolved(systemOrientation: dockSettings.orientation)
     }
 
-    private var paletteInset: CGFloat {
-        switch position {
-        case .bottom, .top:
-            max(0, state.dockFrame.height)
-        case .left, .right:
-            max(0, state.dockFrame.width)
-        }
-    }
-
     private func browserSize(in availableSize: CGSize) -> CGSize {
         let crossAxisPadding: CGFloat = 56
         let panelMargin: CGFloat = 48
 
         let availableWidth = max(
-            680,
-            availableSize.width - crossAxisPadding - (position.isVertical ? paletteInset : 0)
+            0,
+            availableSize.width - crossAxisPadding
         )
         let availableHeight = max(
-            480,
-            availableSize.height - crossAxisPadding - (position.isVertical ? 0 : paletteInset)
+            0,
+            availableSize.height - crossAxisPadding
         )
 
         return CGSize(
             width: min(position.isVertical ? 960 : 1120, availableWidth),
-            height: min(720, availableHeight - panelMargin)
+            height: min(720, max(0, availableHeight - panelMargin))
         )
     }
 }
