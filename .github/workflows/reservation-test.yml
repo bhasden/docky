@@ -21,10 +21,10 @@ jobs:
           cd build/Build/Products/Debug
           codesign --verify --deep --strict Docky.app
           lipo -archs Docky.app/Contents/MacOS/Docky
-          ditto -c -k --keepParent Docky.app "$GITHUB_WORKSPACE/Docky-a54c28b.zip"
-          shasum -a 256 "$GITHUB_WORKSPACE/Docky-a54c28b.zip"
+          ditto -c -k --keepParent Docky.app "$GITHUB_WORKSPACE/Docky-snap-v2.zip"
+          shasum -a 256 "$GITHUB_WORKSPACE/Docky-snap-v2.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: Docky-test
-          path: Docky-a54c28b.zip
+          path: Docky-snap-v2.zip
           retention-days: 14
