@@ -60,7 +60,7 @@ final class WindowReservationService {
         let trusted = AXIsProcessTrusted()
         let active = registrySubscription != nil
         var lines = [
-            "Docky snap test v3",
+            "Docky snap test v3 • \(preferences.windowDisplayTarget.title) • \(NSScreen.screens.count) screens",
             "Accessibility: \(trusted ? "Granted" : "Denied") • Resize Windows: \(preferences.maximizedWindowBehavior == .resizeWindow ? "on" : "off")",
             "Service: \(active ? "active" : "inactive") • Mouse monitor: \(dragMonitor != nil ? "on" : "off")",
             "Windows: \(registry.windows.count) • Updates: \(changes) • Top drops: \(drops)"
@@ -103,7 +103,7 @@ final class WindowReservationService {
                 self.record("No visible dock reservation.")
                 return
             }
-            self.record("Same screen: \(self.screenContaining(rect) == screen), overlaps: \(rect.intersects(dock)), flush edges: \(self.flushEdgeCount(of: rect, against: screen.visibleFrame))")
+            self.record("Same screen: \(self.screenContaining(rect)?.frame == screen.frame), overlaps: \(rect.intersects(dock)), flush edges: \(self.flushEdgeCount(of: rect, against: screen.visibleFrame))")
             if self.fillsVisibleFrame(rect, screen.visibleFrame), self.windowCooldowns[window.id] == nil {
                 self.stuckFrames[window.id] = nil
                 self.pendingTargets[window.id] = nil
@@ -118,6 +118,18 @@ final class WindowReservationService {
     private init() {}
 
     func start() {
+        // When Docky follows the pointer, its screen can change after the
+        // final AX update. A stationary maximized window emits no new event.
+        NotificationCenter.default.publisher(for: NSWindow.didChangeScreenNotification)
+            .filter { $0.object is MainWindow }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.registrySubscription != nil else { return }
+                self.record("Dock changed display")
+                self.scan(windows: self.registry.windows)
+            }
+            .store(in: &cancellables)
+
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
@@ -181,7 +193,7 @@ final class WindowReservationService {
     // drop. Give the focused window one fresh check after the animation.
     private func checkTopEdgeDrop() {
         let point = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: {
+        guard NSScreen.screens.contains(where: {
             point.x >= $0.frame.minX && point.x < $0.frame.maxX &&
             point.y >= $0.visibleFrame.maxY - 16 && point.y <= $0.frame.maxY
         }), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
@@ -197,9 +209,14 @@ final class WindowReservationService {
                 return
             }
             let rect = self.flipY(frame, primaryHeight: height)
-            let visible = screen.visibleFrame
+            guard let destination = self.screenContaining(rect) else {
+                self.record("Drop outside known screens")
+                return
+            }
+            let visible = destination.visibleFrame
             self.record("Drop: " + NSStringFromRect(rect))
             let fills = self.fillsVisibleFrame(rect, visible)
+            self.record("Drop screen: " + NSStringFromRect(visible) + ", fill: " + String(fills))
             self.logger.notice("Drop: window \(NSStringFromRect(rect), privacy: .public), visible \(NSStringFromRect(visible), privacy: .public), fill \(fills)")
             guard fills, self.windowCooldowns[window.id] == nil else { return }
             self.stuckFrames[window.id] = nil
@@ -278,7 +295,7 @@ final class WindowReservationService {
             let nsFrame = flipY(axFrame, primaryHeight: primaryScreenHeight)
 
             // Only act on windows on the same screen as Docky.
-            guard let windowScreen = screenContaining(nsFrame), windowScreen == dockyScreen else { continue }
+            guard let windowScreen = screenContaining(nsFrame), windowScreen.frame == dockyScreen.frame else { continue }
 
             // Tile/maximize signature: window intersects Docky AND is anchored
             // to ≥2 edges of the visible frame. This catches full maximize (4
@@ -335,6 +352,7 @@ final class WindowReservationService {
         var best: (screen: NSScreen, area: CGFloat)?
         for screen in NSScreen.screens {
             let intersection = screen.frame.intersection(frame)
+            guard !intersection.isEmpty else { continue }
             let area = intersection.width * intersection.height
             if area > 0, area > (best?.area ?? 0) {
                 best = (screen, area)
