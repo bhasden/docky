@@ -1,0 +1,30 @@
+name: Docky local test
+on:
+  push:
+    branches: [build/docky-reservation-test]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify Docky
+        run: |
+          xcodebuild -version
+          xcodebuild -project Docky.xcodeproj -scheme Docky -configuration Debug \
+            -destination 'generic/platform=macOS' -derivedDataPath build \
+            ONLY_ACTIVE_ARCH=NO CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= build
+          cd build/Build/Products/Debug
+          codesign --verify --deep --strict Docky.app
+          lipo -archs Docky.app/Contents/MacOS/Docky
+          ditto -c -k --keepParent Docky.app "$GITHUB_WORKSPACE/Docky-a54c28b.zip"
+          shasum -a 256 "$GITHUB_WORKSPACE/Docky-a54c28b.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Docky-test
+          path: Docky-a54c28b.zip
+          retention-days: 14
