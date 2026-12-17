@@ -17,6 +17,7 @@
 import AppKit
 import Combine
 import Foundation
+import os
 
 final class WindowReservationService {
     static let shared = WindowReservationService()
@@ -38,7 +39,10 @@ final class WindowReservationService {
     private let matchTolerance: CGFloat = 1
     private let edgeTolerance: CGFloat = 2
 
-    private enum DockSide { case top, bottom, left, right }
+    private let logger = Logger(subsystem: "gt.quintero.Docky", category: "Reservation")
+    private var dragMonitor: Any?
+    private var dragged = false
+    private var snapCheck: DispatchWorkItem?
 
     private init() {}
 
@@ -66,6 +70,7 @@ final class WindowReservationService {
 
     private func updateActivation(mode: MaximizedWindowBehavior, status: PermissionStatus) {
         let shouldBeActive = (mode == .resizeWindow) && (status == .granted)
+        logger.notice("Resize mode: \(mode == .resizeWindow), accessibility: \(status == .granted)")
         if shouldBeActive {
             attachIfNeeded()
         } else {
@@ -75,6 +80,16 @@ final class WindowReservationService {
 
     private func attachIfNeeded() {
         guard registrySubscription == nil else { return }
+        dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            guard let self else { return }
+            if event.type == .leftMouseDragged {
+                if !self.dragged { self.snapCheck?.cancel() }
+                self.dragged = true
+            } else if self.dragged {
+                self.dragged = false
+                self.checkTopEdgeDrop()
+            }
+        }
         registrySubscription = registry.$windows
             .receive(on: DispatchQueue.main)
             .sink { [weak self] windows in
@@ -82,7 +97,42 @@ final class WindowReservationService {
             }
     }
 
+    // The Window Manager can overwrite a resize while animating a top-edge
+    // drop. Give the focused window one fresh check after the animation.
+    private func checkTopEdgeDrop() {
+        let point = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: {
+            point.x >= $0.frame.minX && point.x < $0.frame.maxX &&
+            point.y >= $0.visibleFrame.maxY - 16 && point.y <= $0.frame.maxY
+        }), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+
+        let check = DispatchWorkItem { [weak self] in
+            guard let self, self.registrySubscription != nil,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            guard let window = self.registry.refreshFocusedWindow(pid: pid),
+                  let frame = window.frame, let height = NSScreen.screens.first?.frame.height else {
+                self.logger.notice("Drop: no focused window frame")
+                return
+            }
+            let rect = self.flipY(frame, primaryHeight: height)
+            let visible = screen.visibleFrame
+            let fills = self.fillsVisibleFrame(rect, visible)
+            self.logger.notice("Drop: window \(NSStringFromRect(rect), privacy: .public), visible \(NSStringFromRect(visible), privacy: .public), fill \(fills)")
+            guard fills, self.windowCooldowns[window.id] == nil else { return }
+            self.stuckFrames[window.id] = nil
+            self.pendingTargets[window.id] = nil
+            self.scan(windows: [window])
+        }
+        snapCheck = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: check)
+    }
+
     private func detach() {
+        if let dragMonitor { NSEvent.removeMonitor(dragMonitor) }
+        dragMonitor = nil
+        dragged = false
+        snapCheck?.cancel()
+        snapCheck = nil
         registrySubscription?.cancel()
         registrySubscription = nil
         windowCooldowns.removeAll()
@@ -108,7 +158,9 @@ final class WindowReservationService {
         else { return }
 
         let visibleFrame = dockyScreen.visibleFrame
-        guard let dockySide = side(of: dockyFrame, on: visibleFrame) else { return }
+        // MainWindow anchors horizontal docks to screen.frame, which can
+        // differ from visibleFrame by the menu bar or system Dock.
+        let dockySide = preferences.windowPosition.resolved(systemOrientation: DockSettingsService.shared.orientation)
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
 
@@ -147,7 +199,7 @@ final class WindowReservationService {
             // flush edges), half tiles (3), and quarter tiles (2) without
             // resizing free-floating windows that happen to overlap Docky.
             guard nsFrame.intersects(dockyFrame) else { continue }
-            guard flushEdgeCount(of: nsFrame, against: visibleFrame) >= 2 else { continue }
+            guard flushEdgeCount(of: nsFrame, against: visibleFrame) >= 2 || fillsVisibleFrame(nsFrame, visibleFrame) else { continue }
 
             // Push the window off Docky's strip.
             let nsTarget = pushAway(nsFrame, from: dockyFrame, on: dockySide)
@@ -159,6 +211,7 @@ final class WindowReservationService {
             // AX setters take flipped-Y coordinates; convert before applying.
             let axTarget = flipY(nsTarget, primaryHeight: primaryScreenHeight)
             let succeeded = registry.resize(window, to: axTarget)
+            logger.notice("Resize: target \(NSStringFromRect(axTarget), privacy: .public), accepted \(succeeded)")
             if succeeded {
                 let id = window.id
                 let deadline = DispatchTime.now() + cooldownInterval
@@ -203,24 +256,13 @@ final class WindowReservationService {
         return best?.screen
     }
 
-    /// Identifies which edge of the visible frame Docky is flush against.
-    /// Returns nil when Docky isn't anchored to any edge (corner-floating or
-    /// inset by more than the edge tolerance), in which case there's no clean
-    /// reservation strip to subtract.
-    private func side(of dock: CGRect, on visible: CGRect) -> DockSide? {
-        if abs(dock.minX - visible.minX) < edgeTolerance, dock.maxX < visible.maxX - edgeTolerance {
-            return .left
-        }
-        if abs(dock.maxX - visible.maxX) < edgeTolerance, dock.minX > visible.minX + edgeTolerance {
-            return .right
-        }
-        if abs(dock.minY - visible.minY) < edgeTolerance, dock.maxY < visible.maxY - edgeTolerance {
-            return .bottom
-        }
-        if abs(dock.maxY - visible.maxY) < edgeTolerance, dock.minY > visible.minY + edgeTolerance {
-            return .top
-        }
-        return nil
+    /// A macOS Fill with tiling margins has a small, nearly uniform inset
+    /// on all four sides. Keep the tighter two-edge rule for smaller tiles.
+    private func fillsVisibleFrame(_ frame: CGRect, _ visible: CGRect) -> Bool {
+        let gaps = [frame.minX - visible.minX, visible.maxX - frame.maxX,
+                    frame.minY - visible.minY, visible.maxY - frame.maxY]
+        guard let low = gaps.min(), let high = gaps.max() else { return false }
+        return low >= -edgeTolerance && high <= 16 && high - low <= edgeTolerance
     }
 
     /// Counts how many of `frame`'s edges sit flush against `visible`. macOS
@@ -239,7 +281,7 @@ final class WindowReservationService {
     /// Shrinks `frame` so it no longer overlaps Docky, by advancing the side
     /// of the frame that touches Docky's strip. Other edges are preserved so
     /// half/quarter tiles keep their cross-axis anchoring.
-    private func pushAway(_ frame: CGRect, from dock: CGRect, on side: DockSide) -> CGRect {
+    private func pushAway(_ frame: CGRect, from dock: CGRect, on side: ResolvedDockWindowPosition) -> CGRect {
         var result = frame
         switch side {
         case .left:

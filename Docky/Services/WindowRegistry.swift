@@ -768,23 +768,28 @@ final class WindowRegistry: ObservableObject {
             return
         }
 
-        let appElement = AXUIElementCreateApplication(pid)
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(
-                appElement,
-                kAXFocusedWindowAttribute as CFString,
-                &value
-              ) == .success,
-              let value,
-              CFGetTypeID(value) == AXUIElementGetTypeID() else {
-            // No focused window reported — refresh in place so we at least
-            // pick up state changes (hide/unhide, fresh windows).
+        guard let focusedElement = focusedWindowElement(pid: pid) else {
             syncWindows(for: pid)
             return
         }
-
-        let focusedElement = value as! AXUIElement
         bumpWindowToTop(element: focusedElement, pid: pid)
+    }
+
+    private func focusedWindowElement(pid: pid_t) -> AXUIElement? {
+        let appElement = AXUIElementCreateApplication(pid)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    /// A snap animation can finish without a final AX resize notification.
+    func refreshFocusedWindow(pid: pid_t) -> AppWindow? {
+        guard let element = focusedWindowElement(pid: pid),
+              boolAttribute("AXFullScreen" as CFString, of: element) != true else { return nil }
+        updateFrameOrSync(element: element, pid: pid)
+        let id = WindowID(element: element)
+        return windows.first { $0.id == id }
     }
 
     func liveWindows(for pid: pid_t) -> [AppWindow] {
