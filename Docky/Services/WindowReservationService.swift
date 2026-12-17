@@ -27,9 +27,8 @@ final class WindowReservationService {
 
     private var cancellables: Set<AnyCancellable> = []
     private var registrySubscription: AnyCancellable?
-    private var windowCooldowns: [WindowID: Date] = [:]
-    /// AX-space frame we last asked each window to take, checked on the
-    /// next scan to see whether the resize landed.
+    private var windowCooldowns: [WindowID: DispatchTime] = [:]
+    /// AX-space targets that have not yet been observed in the registry.
     private var pendingTargets: [WindowID: CGRect] = [:]
     /// AX-space frame a window settled at after a resize that didn't land.
     /// The window is left alone while it stays there, so an app that refuses
@@ -79,7 +78,7 @@ final class WindowReservationService {
         registrySubscription = registry.$windows
             .receive(on: DispatchQueue.main)
             .sink { [weak self] windows in
-                self?.scan(windows: windows)
+                self?.registryDidChange(windows)
             }
     }
 
@@ -89,6 +88,16 @@ final class WindowReservationService {
         windowCooldowns.removeAll()
         pendingTargets.removeAll()
         stuckFrames.removeAll()
+    }
+
+    private func registryDidChange(_ windows: [AppWindow]) {
+        // Drop bookkeeping for windows that no longer exist.
+        let liveIDs = Set(windows.map(\.id))
+        windowCooldowns = windowCooldowns.filter { liveIDs.contains($0.key) }
+        pendingTargets = pendingTargets.filter { liveIDs.contains($0.key) }
+        stuckFrames = stuckFrames.filter { liveIDs.contains($0.key) }
+
+        scan(windows: windows)
     }
 
     private func scan(windows: [AppWindow]) {
@@ -102,17 +111,16 @@ final class WindowReservationService {
         guard let dockySide = side(of: dockyFrame, on: visibleFrame) else { return }
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        let now = Date()
-
-        // Drop bookkeeping for windows that no longer exist.
-        let liveIDs = Set(windows.map(\.id))
-        pendingTargets = pendingTargets.filter { liveIDs.contains($0.key) }
-        stuckFrames = stuckFrames.filter { liveIDs.contains($0.key) }
 
         for window in windows where window.processIdentifier != ownPID {
-            if let until = windowCooldowns[window.id], now < until { continue }
-
             guard let axFrame = window.frame else { continue }
+
+            // AX often reports success during the cooldown. Remember it now,
+            // or the next user resize can be mistaken for a failed write.
+            if let target = pendingTargets[window.id], rectsMatch(axFrame, target) {
+                pendingTargets[window.id] = nil
+            }
+            if windowCooldowns[window.id] != nil { continue }
 
             // A window that didn't take our last resize stays untouched until
             // its frame changes (e.g. the user maximizes it again). Without
@@ -122,8 +130,7 @@ final class WindowReservationService {
                 if rectsMatch(axFrame, stuck) { continue }
                 stuckFrames[window.id] = nil
             }
-            if let target = pendingTargets.removeValue(forKey: window.id),
-               !rectsMatch(axFrame, target) {
+            if pendingTargets.removeValue(forKey: window.id) != nil {
                 stuckFrames[window.id] = axFrame
                 continue
             }
@@ -153,8 +160,19 @@ final class WindowReservationService {
             let axTarget = flipY(nsTarget, primaryHeight: primaryScreenHeight)
             let succeeded = registry.resize(window, to: axTarget)
             if succeeded {
-                windowCooldowns[window.id] = now.addingTimeInterval(cooldownInterval)
-                pendingTargets[window.id] = axTarget
+                let id = window.id
+                let deadline = DispatchTime.now() + cooldownInterval
+                windowCooldowns[id] = deadline
+                pendingTargets[id] = axTarget
+
+                // A snap during cooldown may be the final AX event. Recheck
+                // the latest frame even if the registry stops publishing.
+                DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
+                    guard let self, self.windowCooldowns[id] == deadline else { return }
+                    self.windowCooldowns[id] = nil
+                    guard let latest = self.registry.windows.first(where: { $0.id == id }) else { return }
+                    self.scan(windows: [latest])
+                }
             }
         }
     }
