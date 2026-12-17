@@ -4,6 +4,7 @@
 //
 
 import SwiftUI
+import AppKit
 
 struct BehaviorSettingsView: View {
     enum Subsection {
@@ -258,6 +259,24 @@ struct BehaviorSettingsView: View {
                 Text(preferences.maximizedWindowBehavior.detail)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                Divider()
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text(verbatim: WindowReservationService.shared.report)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Button("Check in 8 seconds") {
+                        WindowReservationService.shared.scheduleProbe()
+                    }
+                    Button("Copy report") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(WindowReservationService.shared.report, forType: .string)
+                    }
+                }
+                .buttonStyle(.bordered)
+
             }
             .padding(.vertical, 4)
 

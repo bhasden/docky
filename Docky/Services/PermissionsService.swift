@@ -401,7 +401,7 @@ final class PermissionsService: ObservableObject {
         }
     }
 
-    private func refreshAccessibility() {
+    func refreshAccessibility() {
         let granted = AXIsProcessTrusted()
         accessibility = granted ? .granted : .denied
         accessibilityGrantMethod = granted ? .accessibility : nil

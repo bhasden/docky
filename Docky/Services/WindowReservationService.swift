@@ -15,6 +15,7 @@
 //
 
 import AppKit
+import ApplicationServices
 import Combine
 import Foundation
 import os
@@ -44,9 +45,88 @@ final class WindowReservationService {
     private var dragged = false
     private var snapCheck: DispatchWorkItem?
 
+    private var events: [String] = []
+    private var changes = 0
+    private var drops = 0
+    private var probe: DispatchWorkItem?
+
+    private func record(_ message: String) {
+        if events.last == message { return }
+        events.append(message)
+        if events.count > 12 { events.removeFirst() }
+    }
+
+    var report: String {
+        let trusted = AXIsProcessTrusted()
+        let active = registrySubscription != nil
+        var lines = [
+            "Docky snap test v3",
+            "Accessibility: \(trusted ? "Granted" : "Denied") • Resize Windows: \(preferences.maximizedWindowBehavior == .resizeWindow ? "on" : "off")",
+            "Service: \(active ? "active" : "inactive") • Mouse monitor: \(dragMonitor != nil ? "on" : "off")",
+            "Windows: \(registry.windows.count) • Updates: \(changes) • Top drops: \(drops)"
+        ]
+        if let main = NSApp.windows.compactMap({ $0 as? MainWindow }).first {
+            lines.append("Dock: " + (main.currentReservationFrame.map { NSStringFromRect($0) } ?? "hidden"))
+            lines.append("Usable screen: " + (main.screen.map { NSStringFromRect($0.visibleFrame) } ?? "missing"))
+        } else {
+            lines.append("Dock window missing")
+        }
+        return (lines + events).joined(separator: "\n")
+    }
+
+    func scheduleProbe() {
+        permissions.refreshAccessibility()
+        probe?.cancel()
+        events.removeAll()
+        guard AXIsProcessTrusted(), preferences.maximizedWindowBehavior == .resizeWindow else {
+            record("Check stopped. Enable Accessibility and Resize Windows.")
+            return
+        }
+        record("Switch to the affected app and maximize it within 8 seconds.")
+        let task = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard self.registrySubscription != nil, AXIsProcessTrusted(),
+                  let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                  pid != ProcessInfo.processInfo.processIdentifier else {
+                self.record("Check stopped. No active service or another app was not focused.")
+                return
+            }
+            guard let window = self.registry.refreshFocusedWindow(pid: pid),
+                  let frame = window.frame, let height = NSScreen.screens.first?.frame.height else {
+                self.record("No accessible focused window. Try a regular Finder window.")
+                return
+            }
+            let rect = self.flipY(frame, primaryHeight: height)
+            self.record("Focused window: " + NSStringFromRect(rect))
+            guard let main = NSApp.windows.compactMap({ $0 as? MainWindow }).first,
+                  let screen = main.screen, let dock = main.currentReservationFrame else {
+                self.record("No visible dock reservation.")
+                return
+            }
+            self.record("Same screen: \(self.screenContaining(rect) == screen), overlaps: \(rect.intersects(dock)), flush edges: \(self.flushEdgeCount(of: rect, against: screen.visibleFrame))")
+            if self.fillsVisibleFrame(rect, screen.visibleFrame), self.windowCooldowns[window.id] == nil {
+                self.stuckFrames[window.id] = nil
+                self.pendingTargets[window.id] = nil
+            }
+            self.scan(windows: [window])
+            self.record("Check complete")
+        }
+        probe = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: task)
+    }
+
     private init() {}
 
     func start() {
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.preferences.maximizedWindowBehavior == .resizeWindow,
+                      AXIsProcessTrusted() != (self.permissions.accessibility == .granted) else { return }
+                self.permissions.refreshAccessibility()
+            }
+            .store(in: &cancellables)
+
         // `permissions.$accessibility` is still ObservableObject-based,
         // so re-derive both inputs every time either side fires. The
         // Observation read of `preferences.maximizedWindowBehavior`
@@ -106,16 +186,19 @@ final class WindowReservationService {
             point.y >= $0.visibleFrame.maxY - 16 && point.y <= $0.frame.maxY
         }), let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
 
+        drops += 1
         let check = DispatchWorkItem { [weak self] in
             guard let self, self.registrySubscription != nil,
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
             guard let window = self.registry.refreshFocusedWindow(pid: pid),
                   let frame = window.frame, let height = NSScreen.screens.first?.frame.height else {
+                self.record("Drop: no focused window frame")
                 self.logger.notice("Drop: no focused window frame")
                 return
             }
             let rect = self.flipY(frame, primaryHeight: height)
             let visible = screen.visibleFrame
+            self.record("Drop: " + NSStringFromRect(rect))
             let fills = self.fillsVisibleFrame(rect, visible)
             self.logger.notice("Drop: window \(NSStringFromRect(rect), privacy: .public), visible \(NSStringFromRect(visible), privacy: .public), fill \(fills)")
             guard fills, self.windowCooldowns[window.id] == nil else { return }
@@ -128,6 +211,7 @@ final class WindowReservationService {
     }
 
     private func detach() {
+        probe?.cancel()
         if let dragMonitor { NSEvent.removeMonitor(dragMonitor) }
         dragMonitor = nil
         dragged = false
@@ -141,6 +225,7 @@ final class WindowReservationService {
     }
 
     private func registryDidChange(_ windows: [AppWindow]) {
+        changes += 1
         // Drop bookkeeping for windows that no longer exist.
         let liveIDs = Set(windows.map(\.id))
         windowCooldowns = windowCooldowns.filter { liveIDs.contains($0.key) }
@@ -183,6 +268,7 @@ final class WindowReservationService {
                 stuckFrames[window.id] = nil
             }
             if pendingTargets.removeValue(forKey: window.id) != nil {
+                record("Resize did not settle at target. AX: " + NSStringFromRect(axFrame))
                 stuckFrames[window.id] = axFrame
                 continue
             }
@@ -211,6 +297,7 @@ final class WindowReservationService {
             // AX setters take flipped-Y coordinates; convert before applying.
             let axTarget = flipY(nsTarget, primaryHeight: primaryScreenHeight)
             let succeeded = registry.resize(window, to: axTarget)
+            record("Resize to " + NSStringFromRect(nsTarget) + (succeeded ? " accepted" : " rejected"))
             logger.notice("Resize: target \(NSStringFromRect(axTarget), privacy: .public), accepted \(succeeded)")
             if succeeded {
                 let id = window.id
