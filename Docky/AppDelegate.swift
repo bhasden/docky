@@ -52,7 +52,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         _ = AppUpdateService.shared
         _ = LaunchpadHotKeyService.shared
         _ = LaunchpadOverlayService.shared
-        AppUpdateService.shared.checkForUpdatesInBackground()
+        // Test builds are distributed through the fork, outside the release feed.
         WindowReservationService.shared.start()
         DockBadgeService.shared.start()
 
@@ -393,7 +393,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private func showMainWindow() {
         mainWindowController = makeMainWindowController()
         mainWindowController?.showWindow(self)
-        DockyPreferences.shared.enableOpenAtLoginOnFirstLaunchIfNeeded()
+        // Keep the test copy out of login items on first launch.
     }
 
     private func makeMainWindowController() -> MainWindowController? {

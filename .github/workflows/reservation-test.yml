@@ -7,7 +7,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-26-intel
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,12 +19,20 @@ jobs:
             -destination 'generic/platform=macOS' -derivedDataPath build \
             ONLY_ACTIVE_ARCH=NO CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= build
           cd build/Build/Products/Debug
-          codesign --verify --deep --strict Docky.app
-          lipo -archs Docky.app/Contents/MacOS/Docky
-          ditto -c -k --keepParent Docky.app "$GITHUB_WORKSPACE/Docky-snap-v3.zip"
-          shasum -a 256 "$GITHUB_WORKSPACE/Docky-snap-v3.zip"
+          app="Docky Test.app"
+          ditto -c -k --keepParent "$app" "$GITHUB_WORKSPACE/Docky-Test-v4.zip"
+          ditto -x -k "$GITHUB_WORKSPACE/Docky-Test-v4.zip" "$RUNNER_TEMP/verify"
+          cd "$RUNNER_TEMP/verify"
+          codesign --verify --deep --strict "$app"
+          codesign -dv "$app" 2>&1 | grep -Fx "Identifier=com.bhasden.DockyTest"
+          plist="$app/Contents/Info.plist"
+          for key in CFBundleName CFBundleDisplayName CFBundleExecutable; do
+            plutil -extract "$key" raw -o - "$plist" | grep -Fx "Docky Test"
+          done
+          lipo -archs "$app/Contents/MacOS/Docky Test"
+          shasum -a 256 "$GITHUB_WORKSPACE/Docky-Test-v4.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: Docky-test
-          path: Docky-snap-v3.zip
+          name: Docky-Test-v4
+          path: Docky-Test-v4.zip
           retention-days: 14

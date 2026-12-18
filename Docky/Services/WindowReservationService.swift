@@ -60,7 +60,7 @@ final class WindowReservationService {
         let trusted = AXIsProcessTrusted()
         let active = registrySubscription != nil
         var lines = [
-            "Docky snap test v3 • \(preferences.windowDisplayTarget.title) • \(NSScreen.screens.count) screens",
+            "Docky Test v4 • \(preferences.windowDisplayTarget.title) • \(NSScreen.screens.count) screens",
             "Accessibility: \(trusted ? "Granted" : "Denied") • Resize Windows: \(preferences.maximizedWindowBehavior == .resizeWindow ? "on" : "off")",
             "Service: \(active ? "active" : "inactive") • Mouse monitor: \(dragMonitor != nil ? "on" : "off")",
             "Windows: \(registry.windows.count) • Updates: \(changes) • Top drops: \(drops)"
